@@ -91,6 +91,7 @@ Beide Wege sind **nicht offiziell dokumentiert** und können sich ohne Vorwarnun
   kann ihn auslesen. Zurückziehen kannst du ihn auf claude.ai.
 - Die TLS-Verbindung wird gegen gängige Root-Zertifikate geprüft (`src/roots.h`).
   Es gibt **kein** `setInsecure()`.
+- Poste den Token nie in Issues, Screenshots oder Logs. Wenn du ihn versehentlich veröffentlichst, ziehe ihn sofort auf claude.ai zurück.
 - Das Setup-WLAN ist mit einem Passwort geschützt. Ändere es bei Bedarf in `main.cpp` (`AP_PASS`).
 
 ## Einstellungen in `src/main.cpp`
@@ -98,3 +99,12 @@ Beide Wege sind **nicht offiziell dokumentiert** und können sich ohne Vorwarnun
 - `POLL_MS`: Abfrageintervall (Standard: 2 Minuten)
 - `TZ_INFO`: Zeitzone (Standard: Europa/Berlin)
 - `AP_NAME` / `AP_PASS`: Name und Passwort des Setup-WLANs
+
+## Hinweis
+
+Dies ist ein privates Hobbyprojekt und steht in keiner Verbindung zu Anthropic oder NMMiner.
+„Claude“ und „NMMiner“ sind Marken ihrer jeweiligen Inhaber. Die Nutzung erfolgt auf eigene Verantwortung.
+
+## Lizenz
+
+MIT (siehe LICENSE).
