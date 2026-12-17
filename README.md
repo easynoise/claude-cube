@@ -61,9 +61,10 @@ Danach verbindet sich der Würfel und holt alle 2 Minuten die aktuellen Werte.
 ## Woher kommen die Daten?
 
 1. **Usage-API** (`api.anthropic.com/api/oauth/usage`): Das ist dieselbe Quelle wie `/usage` in Claude Code.
-   Die Abfrage kostet keine Nutzung.
-2. **Ausweichweg:** Ein `setup-token` ist offiziell nur für Inferenz freigegeben.
-   Lehnt die Usage-API ihn ab (401/403), schaltet der Würfel automatisch um.
+   Die Abfrage kostet keine Nutzung, wird in der Praxis aber **fast immer mit 429 abgelehnt**
+   (aggressives Rate-Limit).
+2. **Ausweichweg (in der Praxis der Normalfall):** Ein `setup-token` ist offiziell nur für Inferenz freigegeben.
+   Lehnt die Usage-API ihn ab (401/403/429), schaltet der Würfel automatisch um.
    Er schickt dann alle 5 Minuten eine Mini-Anfrage an Haiku (1 Ausgabe-Token) und liest die
    Rate-Limit-Header aus. Das verbraucht einen winzigen Teil deines Limits.
    Auf der Detailseite steht unter „Quelle“, welcher Weg aktiv ist.
