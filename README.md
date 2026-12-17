@@ -3,12 +3,16 @@
 Eigene Firmware für den NMMiner **NM-TV-154** (ESP32 + 1,54"-Display 240×240).
 Auf dem Display siehst du:
 
-- **Session** – Nutzung im 5-Stunden-Fenster in %, mit Balken
-- **Weekly** – Nutzung im Wochenlimit in %, mit Balken
-- **Reset** – Countdown bis zum Reset der Session
-- oben eine animierte Pixel-Art-Szene (Code wird getippt, Kaffee dampft, Sterne funkeln)
+- oben der Prompt `> claude --usage` mit blinkendem Cursor und dem Status (`[ok]`, `[offline]`, …)
+- **session** – Nutzung im 5-Stunden-Fenster als Text-Balken, z. B. `[#########-----] 67%`
+- **weekly** – Nutzung im Wochenlimit, ebenso
+- **reset_in** – Countdown bis zum Reset der Session
+- eine animierte Pixel-Art-Szene (Code wird getippt, Kaffee dampft, Sterne funkeln).
+  Nach jeder Abfrage kommt eine Katze vorbei, legt sich vor den Monitor und wird 10 s gestreichelt.
+  Solange tippt der Programmierer nicht weiter.
 
-Die Balken werden ab 75 % orange und ab 90 % rot.
+Die Balken werden ab 75 % orange und ab 90 % rot. Schrift: IBM Plex Mono (SIL Open Font License,
+siehe `src/fonts/OFL.txt`).
 
 ## Bedienung (Touch-Taste oben)
 
@@ -75,10 +79,12 @@ Beide Wege sind **nicht offiziell dokumentiert** und können sich ohne Vorwarnun
 
 | Anzeige oben rechts | Bedeutung |
 |---|---|
-| `offline` | kein WLAN oder Server nicht erreichbar (Detailseite zeigt den Code) |
-| `token?` | Token ungültig oder abgelaufen: über 6 s halten, neuen Token eingeben |
-| `pause` | zu viele Anfragen (429): der Würfel wartet 10 Minuten |
-| `fehler` | Antwort nicht lesbar: vermutlich hat sich die API geändert |
+| `[ok]` | alles in Ordnung |
+| `[offline]` | kein WLAN oder Server nicht erreichbar (Detailseite zeigt den Code) |
+| `[401]` / `[403]` | Token ungültig oder abgelaufen: über 6 s halten, neuen Token eingeben |
+| `[429]` | zu viele Anfragen: der Würfel wartet 10 Minuten |
+| `[setup]` | kein Token gespeichert |
+| `[err]` oder anderer Code | Antwort nicht lesbar: vermutlich hat sich die API geändert |
 
 - **Farben falsch** (Rot und Blau vertauscht): In `platformio.ini` unter `build_flags`
   die Zeile `-DTFT_RGB_ORDER=TFT_BGR` ergänzen.

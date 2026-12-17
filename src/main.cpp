@@ -20,6 +20,10 @@
 #include <TFT_eSPI.h>
 #include <time.h>
 #include "roots.h"
+#include "fonts/PlexMono12.h"
+#include "fonts/PlexMono14.h"
+#include "fonts/PlexMonoBold16.h"
+#include "fonts/PlexMonoBold20.h"
 
 // ---------- Hardware NM-TV-154 ----------
 #define PIN_BL        19   // Backlight, aktiv LOW (PWM)
@@ -47,6 +51,8 @@ static const uint8_t  BRIGHT_LEVELS[] = {255, 160, 90, 40, 12};
 #define C_DIM     0x2945
 #define C_ORANGE  0xFC60
 #define C_RED     0xF8A3
+#define C_GREEN   0x5F2D
+#define C_MUTED   0x4208   // leere Balkenzellen
 
 TFT_eSPI tft;
 TFT_eSprite scene(&tft);   // Pixel-Art-Szene (8 Bit)
@@ -136,24 +142,42 @@ static void setBacklight() {
 // =====================================================================
 //  Zeichnen
 // =====================================================================
+// Smooth Font (IBM Plex Mono) laden. TFT_eSPI schaetzt die Breite des Leerzeichens nur,
+// bei einer Monospace-Schrift muss sie genau einer Zeichenbreite entsprechen.
+static void useFont(TFT_eSPI &d, const uint8_t *f) {
+  if (d.fontLoaded && d.gFont.gArray == f) return;
+  d.loadFont(f);
+  d.gFont.spaceWidth = d.textWidth("0");
+}
+
+static int cursorX = 0;   // Position des blinkenden Cursors hinter dem Prompt
+
+static String statusTag(uint16_t &col) {
+  switch (status) {
+    case ST_OK:       col = C_GREEN;  return "[ok]";
+    case ST_NET_ERR:  col = C_ORANGE; return "[offline]";
+    case ST_AUTH_ERR: col = C_RED;    return "[" + String(lastHttp) + "]";
+    case ST_RATE:     col = C_ORANGE; return "[429]";
+    case ST_NO_TOKEN: col = C_RED;    return "[setup]";
+    case ST_PARSE:    col = C_RED;    return (lastHttp > 0 && lastHttp != 200) ? "[" + String(lastHttp) + "]" : String("[err]");
+    default:          col = C_GREY;   return "[...]";
+  }
+}
+
 static void drawHeader() {
   tft.fillRect(0, 0, 240, 27, C_BG);
-  tft.setFreeFont(&FreeSansBold9pt7b);
+  useFont(tft, PlexMono14);
+  int cw = tft.textWidth("0");
   tft.setTextDatum(ML_DATUM);
-  tft.setTextColor(C_YELLOW);
-  tft.drawString("Claude Usage", 6, 13);
+  tft.setTextColor(C_GREEN, C_BG);
+  tft.drawString(">", 6, 13);
+  tft.setTextColor(C_YELLOW, C_BG);
+  tft.drawString("claude --usage", 6 + 2 * cw, 13);
+  cursorX = 6 + 17 * cw;
 
-  const char *tag = "used";
-  uint16_t col = C_GREY;
-  switch (status) {
-    case ST_NET_ERR:  tag = "offline"; col = C_ORANGE; break;
-    case ST_AUTH_ERR: tag = "token?";  col = C_RED;    break;
-    case ST_RATE:     tag = "pause";   col = C_ORANGE; break;
-    case ST_NO_TOKEN: tag = "setup";   col = C_RED;    break;
-    case ST_PARSE:    tag = "fehler";  col = C_RED;    break;
-    default: break;
-  }
-  tft.setTextFont(2);
+  uint16_t col;
+  String tag = statusTag(col);
+  useFont(tft, PlexMono12);
   tft.setTextDatum(MR_DATUM);
   tft.setTextColor(col, C_BG);
   tft.drawString(tag, 234, 13);
@@ -161,9 +185,89 @@ static void drawHeader() {
   tft.drawFastHLine(0, 130, 240, C_FRAME);
 }
 
+static void drawCursor(bool on) {
+  if (cursorX) tft.fillRect(cursorX, 6, 7, 14, on ? C_YELLOW : C_BG);
+}
+
 // ---- Pixel-Art-Szene: Programmiererin am Schreibtisch bei Nacht ----
 static const int P = 3;  // Pixelgroesse
 static inline void px(int x, int y, int w, int h, uint16_t c) { scene.fillRect(x * P, y * P, w * P, h * P, c); }
+
+// ---- Katze: kommt nach jeder neuen Abfrage vorbei ----
+enum CatState : uint8_t { CAT_OFF, CAT_IN, CAT_LIE, CAT_OUT };
+static CatState catState = CAT_OFF;
+static int      catX = 0;                 // linke Kante in Szene-Pixeln
+static uint32_t catLieSince = 0;
+static const int      CAT_START  = -12;   // ausserhalb links
+static const int      CAT_SPOT   = 35;    // Liegeplatz vor dem Monitor
+static const uint32_t CAT_PET_MS = 10000; // so lange wird gestreichelt
+static const uint16_t CAT_FUR = 0xEC66, CAT_STRIPE = 0xAAC3, CAT_LIGHT = 0xFEF6, CAT_EYE = 0x2104;
+
+static void startCat() {
+  if (catState != CAT_OFF) return;
+  catState = CAT_IN;
+  catX = CAT_START;
+}
+
+// ein Schritt pro Animations-Frame (140 ms)
+static void updateCat() {
+  switch (catState) {
+    case CAT_IN:  if (++catX >= CAT_SPOT) { catState = CAT_LIE; catLieSince = millis(); } break;
+    case CAT_LIE: if (millis() - catLieSince >= CAT_PET_MS) catState = CAT_OUT; break;
+    case CAT_OUT: if (--catX <= CAT_START) catState = CAT_OFF; break;
+    default: break;
+  }
+}
+
+static void drawCat(uint32_t frame) {
+  if (catState == CAT_OFF) return;
+  bool right = catState != CAT_OUT;       // Blickrichtung
+  // Pixel relativ zur Katze (dx 0..10, Blick nach rechts), bei Bedarf gespiegelt
+  auto c = [&](int dx, int y, int w, int h, uint16_t col) {
+    int x = right ? catX + dx : catX + 11 - dx - w;
+    px(x, y, w, h, col);
+  };
+  if (catState == CAT_LIE) {
+    bool swish = (frame / 3) % 2;
+    c(1, 23, 2, 1, CAT_FUR);                     // Schwanz um den Koerper
+    c(0, swish ? 22 : 23, 1, 1, CAT_STRIPE);     // Schwanzspitze wippt
+    c(3, 20, 6, 1, CAT_FUR);                     // Ruecken
+    c(2, 21, 8, 3, CAT_FUR);                     // Koerper
+    c(4, 20, 1, 1, CAT_STRIPE);
+    c(6, 20, 1, 1, CAT_STRIPE);
+    c(5, 22, 1, 1, CAT_STRIPE);
+    c(8, 19, 3, 3, CAT_FUR);                     // Kopf
+    c(8, 18, 1, 1, CAT_FUR);                     // Ohren
+    c(10, 18, 1, 1, CAT_FUR);
+    c(9, 20, 1, 1, CAT_STRIPE);                  // Auge zu (zufrieden)
+    c(10, 21, 1, 1, CAT_LIGHT);                  // Schnauze
+    c(9, 23, 2, 1, CAT_LIGHT);                   // Vorderpfoten
+    // Herzchen steigen auf
+    uint32_t t = frame % 16;
+    if (t < 8) {
+      int hx = catX + 12, hy = 17 - t / 2;
+      px(hx, hy, 1, 1, C_PINK);
+      px(hx + 2, hy, 1, 1, C_PINK);
+      px(hx, hy + 1, 3, 1, C_PINK);
+      px(hx + 1, hy + 2, 1, 1, C_PINK);
+    }
+  } else {
+    bool step = frame % 2;
+    c(1, 18, 1, 2, CAT_FUR);                     // Schwanz hoch
+    c(step ? 0 : 2, 17, 1, 1, CAT_STRIPE);       // Spitze wackelt
+    c(2, 20, 7, 2, CAT_FUR);                     // Koerper
+    c(3, 21, 5, 1, CAT_LIGHT);                   // Bauch
+    c(4, 20, 1, 1, CAT_STRIPE);
+    c(6, 20, 1, 1, CAT_STRIPE);
+    c(8, 19, 3, 2, CAT_FUR);                     // Kopf
+    c(8, 18, 1, 1, CAT_FUR);                     // Ohren
+    c(10, 18, 1, 1, CAT_FUR);
+    c(9, 19, 1, 1, CAT_EYE);                     // Auge
+    c(10, 20, 1, 1, CAT_LIGHT);                  // Schnauze
+    if (step) { c(3, 22, 1, 2, CAT_FUR); c(7, 22, 1, 2, CAT_FUR); }   // Beine
+    else      { c(4, 22, 1, 2, CAT_FUR); c(6, 22, 1, 2, CAT_FUR); }
+  }
+}
 
 static void drawScene(uint32_t frame) {
   // Wand
@@ -207,16 +311,6 @@ static void drawScene(uint32_t frame) {
   px(17, 13, 3, 13, 0x3150);
   px(17, 26, 13, 2, 0x3150);
   px(22, 28, 2, 6, 0x2108);
-  // Person (Seitenansicht, schaut zum Monitor)
-  px(22, 7, 6, 3, 0x39C2);    // Haare
-  px(21, 9, 4, 5, 0x39C2);
-  px(25, 10, 3, 3, 0xF60F);   // Gesicht
-  px(27, 11, 1, 1, 0x2104);   // Auge
-  px(21, 14, 8, 9, 0x6A59);   // Hoodie
-  px(21, 23, 11, 3, 0x2B4D);  // Beine
-  bool typing = (frame / 2) % 2;
-  px(28, 18, 5, 2, 0x5A38);   // Arm
-  px(33, typing ? 21 : 22, 2, 1, 0xF60F);  // Hand tippt
   // Monitor
   px(32, 8, 18, 14, 0x18E5);
   px(33, 9, 16, 12, 0x0A0C);
@@ -229,12 +323,36 @@ static void drawScene(uint32_t frame) {
   const uint16_t lineCol[] = {0x7EBF, 0xFE8C, 0x9F53, 0xFC76, 0x7EBF};
   int total = 0;
   for (int i = 0; i < 5; i++) total += lineLen[i];
-  int typed = (frame % (total + 20));
+  // beim Streicheln der Katze wird nicht weitergetippt
+  static uint32_t typeTick = 0;
+  if (catState != CAT_LIE) typeTick++;
+  int typed = (typeTick % (total + 20));
   for (int i = 0; i < 5 && typed > 0; i++) {
     int n = min((int)lineLen[i], typed);
     px(34 + indent[i], 10 + i * 2, n, 1, lineCol[i]);
     if (n < lineLen[i] && (frame % 4) < 2) px(34 + indent[i] + n, 10 + i * 2, 1, 1, C_WHITE);
     typed -= lineLen[i];
+  }
+  // Katze (vor dem Monitor, hinter der Person)
+  drawCat(frame);
+  // Person (Seitenansicht, schaut zum Monitor)
+  px(22, 7, 6, 3, 0x39C2);    // Haare
+  px(21, 9, 4, 5, 0x39C2);
+  px(25, 10, 3, 3, 0xF60F);   // Gesicht
+  px(27, 11, 1, 1, 0x2104);   // Auge
+  px(21, 14, 8, 9, 0x6A59);   // Hoodie
+  px(21, 23, 11, 3, 0x2B4D);  // Beine
+  if (catState == CAT_LIE) {
+    // streicheln: Hand faehrt ueber den Ruecken hin und her
+    int ph = frame % 10;
+    int hx = catX + 2 + (ph < 5 ? ph : 9 - ph);
+    px(28, 18, 4, 2, 0x5A38);            // Oberarm
+    px(32, 19, hx - 32, 1, 0x5A38);      // Unterarm
+    px(hx, 19, 2, 1, 0xF60F);            // Hand
+  } else {
+    bool typing = (frame / 2) % 2;
+    px(28, 18, 5, 2, 0x5A38);   // Arm
+    px(33, typing ? 21 : 22, 2, 1, 0xF60F);  // Hand tippt
   }
   // Tasse mit Dampf
   px(57, 21, 3, 3, 0xE73C);
@@ -252,66 +370,75 @@ static uint16_t barColor(float v, uint16_t base) {
   return base;
 }
 
-static void drawBar(int y, float v, uint16_t col) {
-  int segs = 58;
-  int filled = (int)(constrain(v, 0.0f, 100.0f) / 100.0f * segs + 0.5f);
-  for (int i = 0; i < segs; i++)
-    row.fillRect(6 + i * 4, y, 3, 4, i < filled ? col : C_DIM);
-}
+// Balken als Text:  [#########-----]  67%
+static const int BAR_CELLS = 14;
 
 static void drawUsageRow(int y, const char *label, uint16_t labelCol, float v) {
   row.fillSprite(C_BG);
-  row.setFreeFont(&FreeSansBold12pt7b);
+  useFont(row, PlexMono14);
   row.setTextDatum(ML_DATUM);
-  row.setTextColor(labelCol);
-  row.drawString(label, 6, 13);
+  row.setTextColor(labelCol, C_BG);
+  row.drawString(label, 6, 8);
+
+  useFont(row, PlexMonoBold16);
+  int cw = row.textWidth("0");
+  int filled = usage.valid ? (int)(constrain(v, 0.0f, 100.0f) / 100.0f * BAR_CELLS + 0.5f) : 0;
+  String on, off;
+  for (int i = 0; i < BAR_CELLS; i++) {
+    if (i < filled) on += '#';
+    else            off += '-';
+  }
+  int x = 6;
+  row.setTextColor(C_GREY, C_BG);
+  row.drawString("[", x, 25);
+  x += cw;
+  if (on.length()) {
+    row.setTextColor(barColor(v, labelCol), C_BG);
+    row.drawString(on, x, 25);
+    x += cw * on.length();
+  }
+  if (off.length()) {
+    row.setTextColor(C_MUTED, C_BG);
+    row.drawString(off, x, 25);
+    x += cw * off.length();
+  }
+  row.setTextColor(C_GREY, C_BG);
+  row.drawString("]", x, 25);
+
   row.setTextDatum(MR_DATUM);
-  row.setTextColor(C_WHITE);
+  row.setTextColor(C_WHITE, C_BG);
   String pct = "--%";
   if (usage.valid) pct = String((int)(v + 0.5f)) + "%";
-  row.drawString(pct, 234, 13);
-  drawBar(28, v, barColor(v, labelCol));
+  row.drawString(pct, 234, 25);
   row.pushSprite(0, y);
 }
 
 static void drawResetRow() {
   row.fillSprite(C_BG);
-  row.setFreeFont(&FreeSans9pt7b);
+  useFont(row, PlexMono14);
   row.setTextDatum(ML_DATUM);
-  row.setTextColor(C_GREY);
-  row.drawString("Reset", 6, 18);
-  row.setFreeFont(&FreeSansBold12pt7b);
+  row.setTextColor(C_GREY, C_BG);
+  row.drawString("reset_in", 6, 18);
+  useFont(row, PlexMonoBold20);
   row.setTextDatum(MR_DATUM);
   if (status == ST_AUTH_ERR || status == ST_NO_TOKEN) {
-    row.setTextColor(C_RED);
-    row.drawString("Token?", 234, 18);
+    row.setTextColor(C_RED, C_BG);
+    row.drawString("token?", 234, 18);
   } else {
-    row.setTextColor(C_YELLOW);
+    row.setTextColor(C_YELLOW, C_BG);
     row.drawString(fmtRemaining(usage.sessionReset), 234, 18);
   }
   row.pushSprite(0, 203);
 }
 
+// Detailseite: je zwei Zeilen in den Zeilen-Sprite zeichnen (flimmerfrei)
 static void drawDetails(bool clear) {
-  if (clear) tft.fillRect(0, 131, 240, 109, C_BG);
-  tft.setTextFont(2);
-  tft.setTextDatum(TL_DATUM);
-  int y = 135;
-  auto line = [&](const char *k, const String &v, uint16_t col) {
-    tft.setTextPadding(0);
-    tft.setTextColor(C_GREY, C_BG);
-    tft.drawString(k, 6, y);
-    tft.setTextColor(col, C_BG);
-    tft.setTextDatum(TR_DATUM);
-    tft.setTextPadding(130);          // alten Text ueberschreiben, ohne Flackern
-    tft.drawString(v, 234, y);
-    tft.setTextPadding(0);
-    tft.setTextDatum(TL_DATUM);
-    y += 17;
-  };
-  line("Session-Reset", fmtClock(usage.sessionReset, false), C_CYAN);
-  line("Wochen-Reset", fmtClock(usage.weeklyReset, true), C_PINK);
-  if (usage.hasOpus) line("Opus (Woche)", String((int)(usage.opus + 0.5f)) + "%", C_WHITE);
+  if (clear) tft.fillRect(0, 131, 240, 4, C_BG);
+  struct Line { const char *k; String v; uint16_t c; } L[6];
+  int n = 0;
+  L[n++] = {"session_reset", fmtClock(usage.sessionReset, false), C_CYAN};
+  L[n++] = {"weekly_reset", fmtClock(usage.weeklyReset, true), C_PINK};
+  if (usage.hasOpus) L[n++] = {"opus_week", String((int)(usage.opus + 0.5f)) + "%", C_WHITE};
   String st;
   switch (status) {
     case ST_OK: {
@@ -326,17 +453,33 @@ static void drawDetails(bool clear) {
     case ST_PARSE:    st = "Antwort unlesbar"; break;
     default:          st = "startet..."; break;
   }
-  line("Status", st, status == ST_OK ? C_WHITE : C_ORANGE);
-  line("Quelle", useProbe ? "Rate-Limit-Header" : "Usage-API", C_GREY);
-  line("IP", WiFi.isConnected() ? WiFi.localIP().toString() : String("kein WLAN"), C_GREY);
+  L[n++] = {"status", st, (uint16_t)(status == ST_OK ? C_WHITE : C_ORANGE)};
+  L[n++] = {"source", useProbe ? "ratelimit-header" : "usage-api", C_GREY};
+  L[n++] = {"ip", WiFi.isConnected() ? WiFi.localIP().toString() : String("kein WLAN"), C_GREY};
+
+  useFont(row, PlexMono12);
+  for (int chunk = 0; chunk < 3; chunk++) {
+    row.fillSprite(C_BG);
+    for (int j = 0; j < 2; j++) {
+      int i = chunk * 2 + j, y = 8 + j * 17;
+      if (i >= n) break;
+      row.setTextDatum(ML_DATUM);
+      row.setTextColor(C_GREY, C_BG);
+      row.drawString(L[i].k, 6, y);
+      row.setTextDatum(MR_DATUM);
+      row.setTextColor(L[i].c, C_BG);
+      row.drawString(L[i].v, 234, y);
+    }
+    row.pushSprite(0, 135 + chunk * 34);
+  }
 }
 
 static void drawLower() {
   static int8_t lastPage = -1;
   static bool lastOpus = false;
   if (page == 0) {
-    drawUsageRow(132, "Session", C_CYAN, usage.session);
-    drawUsageRow(168, "Weekly", C_PINK, usage.weekly);
+    drawUsageRow(132, "session", C_CYAN, usage.session);
+    drawUsageRow(168, "weekly", C_PINK, usage.weekly);
     drawResetRow();
   } else {
     drawDetails(lastPage != page || lastOpus != usage.hasOpus);
@@ -347,11 +490,11 @@ static void drawLower() {
 
 static void drawMessage(const char *title, const String &l1, const String &l2 = "", const String &l3 = "") {
   tft.fillScreen(C_BG);
-  tft.setFreeFont(&FreeSansBold9pt7b);
+  useFont(tft, PlexMonoBold16);
   tft.setTextDatum(TC_DATUM);
-  tft.setTextColor(C_YELLOW);
+  tft.setTextColor(C_YELLOW, C_BG);
   tft.drawString(title, 120, 50);
-  tft.setTextFont(2);
+  useFont(tft, PlexMono12);
   tft.setTextColor(C_WHITE, C_BG);
   tft.drawString(l1, 120, 100);
   tft.setTextColor(C_CYAN, C_BG);
@@ -615,6 +758,7 @@ void loop() {
     nextIntervalMs = status == ST_OK ? (useProbe ? 300000UL : POLL_MS) : status == ST_RATE ? BACKOFF_MS
                    : status == ST_AUTH_ERR ? BACKOFF_MS : RETRY_MS;
     drawLower();
+    startCat();   // nach jeder Abfrage kommt die Katze vorbei
   } else if (!WiFi.isConnected() && status != ST_NET_ERR) {
     status = ST_NET_ERR;
     lastHttp = -2;
@@ -622,6 +766,9 @@ void loop() {
 
   if (status != shownStatus) { shownStatus = status; drawHeader(); drawLower(); }
 
-  if (now - lastAnim >= 140) { lastAnim = now; drawScene(++frame); }
+  if (now - lastAnim >= 140) { lastAnim = now; updateCat(); drawScene(++frame); }
+  static uint32_t lastBlink = 0;
+  static bool cursorOn = false;
+  if (now - lastBlink >= 500) { lastBlink = now; cursorOn = !cursorOn; drawCursor(cursorOn); }
   if (now - lastLower >= 1000) { lastLower = now; drawLower(); }
 }

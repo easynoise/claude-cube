@@ -39,6 +39,12 @@ Antworten und Kommentare bitte auf Deutsch.
 - Alles liegt in `src/main.cpp`. Die Szene ist ein 8-Bit-Sprite (240×102), die Zeilen unten
   ein 16-Bit-Sprite (240×36) – flimmerfrei. Wegen des fehlenden PSRAM sparsam mit RAM
   umgehen: TLS braucht ~45 KB Heap.
+- Schrift: IBM Plex Mono als TFT_eSPI-Smooth-Font (`-DSMOOTH_FONT=1`), Arrays in `src/fonts/`
+  (12/14 Regular, 16/20 Bold), erzeugt mit `tools/make_vlw.py` (braucht `freetype-py`).
+  Immer über `useFont()` laden: Sie setzt die Leerzeichenbreite auf die Monospace-Breite.
+  Für die Kantenglättung `setTextColor(fg, bg)` immer mit Hintergrundfarbe aufrufen.
+- Katze: kommt nach jeder Abfrage (`startCat()`), liegt `CAT_PET_MS` vor dem Monitor; dabei
+  ruht das Code-Tippen.
 - Bedienung: kurz tippen = Seite wechseln, ~1 s halten = Helligkeit, > 6 s = Setup-Portal.
 - Zeitzone `CET-1CEST,M3.5.0,M10.5.0/3`, NTP vor dem ersten TLS-Aufruf (Zertifikatsprüfung).
 - Nach jeder Änderung bauen, flashen und im Monitor prüfen, bevor die Aufgabe als erledigt gilt.
