@@ -14,7 +14,8 @@ import freetype
 CHARS = range(0x21, 0x7F)  # druckbares ASCII ohne Leerzeichen (macht TFT_eSPI selbst)
 
 
-def build(ttf, size):
+def load_glyphs(ttf, size):
+    """Liefert (glyphs, ascent, descent); glyphs = [(cp, h, w, adv, dy, dx, bitmap)]."""
     face = freetype.Face(ttf)
     face.set_pixel_sizes(0, size)
     glyphs = []
@@ -27,8 +28,11 @@ def build(ttf, size):
             start = r * bm.pitch
             rows += bytes(bm.buffer[start:start + bm.width])
         glyphs.append((cp, bm.rows, bm.width, g.advance.x >> 6, g.bitmap_top, g.bitmap_left, bytes(rows)))
-    ascent = face.size.ascender >> 6
-    descent = -(face.size.descender >> 6)
+    return glyphs, face.size.ascender >> 6, -(face.size.descender >> 6)
+
+
+def build(ttf, size):
+    glyphs, ascent, descent = load_glyphs(ttf, size)
     out = bytearray(struct.pack(">iiiiii", len(glyphs), 11, size, 0, ascent, descent))
     for cp, h, w, adv, dy, dx, _ in glyphs:
         out += struct.pack(">iiiiiii", cp, h, w, adv, dy, dx, 0)

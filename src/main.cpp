@@ -269,36 +269,58 @@ static void drawCat(uint32_t frame) {
   }
 }
 
+// Die Wand ist schwarz. Licht gibt es nur vom Monitor (kuehl) und von der Tischlampe (warm).
+// Der 8-Bit-Sprite kennt keine feinen Dunkeltoene, daher ein geordnetes Dithering (Bayer 4x4):
+// je naeher an der Lichtquelle, desto mehr Pixel tragen die Lichtfarbe.
+static void drawWall() {
+  static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  struct Light { int x, y, r; uint16_t col; };
+  static const Light LIGHTS[] = {
+    {123, 45, 46, 0x2109},   // Monitor-Mitte, kuehles Blaugrau
+    {160, 51, 36, 0x4920},   // unter dem Lampenschirm, warmes Braun-Orange
+  };
+  scene.fillRect(0, 0, 240, 24 * P, TFT_BLACK);
+  for (const Light &l : LIGHTS) {
+    int r2 = l.r * l.r;
+    for (int y = max(0, l.y - l.r); y < min(24 * P, l.y + l.r); y++)
+      for (int x = max(0, l.x - l.r); x < min(240, l.x + l.r); x++) {
+        int d2 = (x - l.x) * (x - l.x) + (y - l.y) * (y - l.y);
+        if (d2 >= r2) continue;
+        int level = 16 - d2 * 16 / r2;          // 16 in der Mitte, 0 am Rand
+        if (level > BAYER[y & 3][x & 3]) scene.drawPixel(x, y, l.col);
+      }
+  }
+}
+
 static void drawScene(uint32_t frame) {
-  // Wand
-  px(0, 0, 80, 24, 0x2109);
-  px(0, 0, 80, 3, 0x18C7);
+  // Wand (dunkel, nur vom Monitor und der Lampe beleuchtet)
+  drawWall();
+  // Fenster- und Regalfarben dunkel: im Raum gibt es nur Monitor- und Lampenlicht
+  const uint16_t WIN_FRAME = 0x2109, SHELF = 0x2120;
   // Fenster mit Mond und Sternen
-  px(56, 2, 18, 13, 0x52B1);
+  px(56, 2, 18, 13, WIN_FRAME);
   px(57, 3, 16, 11, 0x0866);
-  px(64, 3, 1, 11, 0x52B1);
-  px(57, 8, 16, 1, 0x52B1);
+  px(64, 3, 1, 11, WIN_FRAME);
+  px(57, 8, 16, 1, WIN_FRAME);
   px(69, 4, 2, 2, 0xFF9A);
   const uint8_t stars[][2] = {{59, 4}, {62, 6}, {58, 11}, {67, 10}, {71, 12}, {61, 12}, {66, 5}};
   for (int i = 0; i < 7; i++)
     if (((frame / 4) + i * 3) % 7 != 0) px(stars[i][0], stars[i][1], 1, 1, 0xCE7F);
   // Buecherregal
-  px(2, 3, 13, 20, 0x49E5);
-  px(3, 4, 11, 18, 0x18A3);
-  const uint16_t bookCol[] = {0xD2A6, 0x4D7F, 0xFE60, 0x6E6D, 0xC21F, 0xFB2C};
+  px(2, 3, 13, 20, SHELF);
+  px(3, 4, 11, 18, TFT_BLACK);
+  // Buecher nur schwach sichtbar: Rot, Blau, Ocker, Gruen, Lila, Petrol
+  const uint16_t bookCol[] = {0x4000, 0x0008, 0x4240, 0x0240, 0x4008, 0x0128};
   for (int s = 0; s < 3; s++) {
     int base = 9 + s * 6;
-    px(3, base, 11, 1, 0x49E5);
+    px(3, base, 11, 1, SHELF);
     for (int b = 0; b < 9; b++) {
       int hgt = 3 + ((b * 7 + s * 3) % 3);
       if ((b + s) % 5 == 4) continue;
       px(4 + b, base - hgt, 1, hgt, bookCol[(b + s * 2) % 6]);
     }
   }
-  // Lampe mit warmem Schein
-  for (int gy = 14; gy < 24; gy++)
-    for (int gx = 48; gx < 58; gx++)
-      if (((gx + gy) & 1) == 0 && abs(gx - 53) + (gy - 14) / 2 < 6) px(gx, gy, 1, 1, 0x3A0A);
+  // Lampe
   px(51, 12, 5, 2, C_YELLOW);
   px(53, 14, 1, 9, 0x7BCF);
   px(52, 23, 3, 1, 0x7BCF);

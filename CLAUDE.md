@@ -45,6 +45,8 @@ Antworten und Kommentare bitte auf Deutsch.
   Für die Kantenglättung `setTextColor(fg, bg)` immer mit Hintergrundfarbe aufrufen.
 - Katze: kommt nach jeder Abfrage (`startCat()`), liegt `CAT_PET_MS` vor dem Monitor; dabei
   ruht das Code-Tippen.
+- README-Bilder (`docs/`): `python tools/render_preview.py <ttf-ordner> docs` bildet die Anzeige
+  in Python nach. Bei Änderungen an `drawScene()`, `drawCat()` oder am Layout dort nachziehen.
 - Bedienung: kurz tippen = Seite wechseln, ~1 s halten = Helligkeit, > 6 s = Setup-Portal.
 - Zeitzone `CET-1CEST,M3.5.0,M10.5.0/3`, NTP vor dem ersten TLS-Aufruf (Zertifikatsprüfung).
 - Nach jeder Änderung bauen, flashen und im Monitor prüfen, bevor die Aufgabe als erledigt gilt.

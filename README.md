@@ -1,6 +1,18 @@
 # Claude Cube – Claude-Nutzung auf dem NM-TV-154
 
 Eigene Firmware für den NMMiner **NM-TV-154** (ESP32 + 1,54"-Display 240×240).
+
+<p align="center">
+  <img src="docs/cube-cat.gif" width="360" alt="Animation: Eine Katze läuft herein, legt sich vor den Monitor und wird gestreichelt">
+</p>
+<p align="center">
+  <img src="docs/cube-overview.png" width="240" alt="Übersicht mit Session, Weekly und Reset">
+  &nbsp;
+  <img src="docs/cube-details.png" width="240" alt="Detailseite mit Reset-Zeiten, Status, Quelle und IP">
+</p>
+<p align="center"><sub>Übersicht und Detailseite, mit Beispielwerten. Die Bilder werden mit
+<code>tools/render_preview.py</code> pixelgenau aus der Szenen- und Textlogik erzeugt.</sub></p>
+
 Auf dem Display siehst du:
 
 - oben der Prompt `> claude --usage` mit blinkendem Cursor und dem Status (`[ok]`, `[offline]`, …)
