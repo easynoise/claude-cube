@@ -6,7 +6,7 @@ main.cpp, muss sie hier nachgezogen werden.
 
 Benoetigt: pip install freetype-py pillow
 Aufruf:    python render_preview.py <ordner mit IBMPlexMono-*.ttf> <ausgabeordner>
-Erzeugt:   cube-cat.gif (Katzenauftritt), cube-overview.png, cube-details.png
+Erzeugt:   cube-cat.gif (Katzenauftritt), cube-overview.png, cube-details.png, cube-codex.png
 """
 import os
 import sys
@@ -299,6 +299,7 @@ class Scene:
 
 # ---------- Text-Bereiche (Nachbau von drawHeader / drawUsageRow / drawResetRow / drawDetails) ----------
 SESSION, WEEKLY, RESET_IN = 42, 78, "2h 14m"
+CODEX_SESSION, CODEX_WEEKLY, CODEX_RESET_IN = 67, 27, "1h 22m"
 
 
 def bar_color(v, base):
@@ -310,12 +311,16 @@ def draw_static(screen, F, page):
     f14, f12, b16, b20 = F
     cw = f14.width("0")
     f14.draw(screen, ">", 6, 13, "ML", C_GREEN, C_BG)
-    f14.draw(screen, "claude --usage", 6 + 2 * cw, 13, "ML", C_YELLOW, C_BG)
+    codex = page == "codex"
+    f14.draw(screen, "codex --usage" if codex else "claude --usage", 6 + 2 * cw, 13, "ML", C_YELLOW, C_BG)
     f12.draw(screen, "[ok]", 234, 13, "MR", C_GREEN, C_BG)
     screen.fill_rect(0, 27, W, 1, C_FRAME)
     screen.fill_rect(0, 130, W, 1, C_FRAME)
-    if page == "overview":
-        for top, label, col, v in ((132, "session", C_CYAN, SESSION), (168, "weekly", C_PINK, WEEKLY)):
+    if page in ("overview", "codex"):
+        rows = ((132, "session", C_CYAN, SESSION), (168, "weekly", C_PINK, WEEKLY))
+        if codex:
+            rows = ((132, "session", C_GREEN, CODEX_SESSION), (168, "weekly", C_CYAN, CODEX_WEEKLY))
+        for top, label, col, v in rows:
             row = Surface(W, 36)
             f14.draw(row, label, 6, 8, "ML", col, C_BG)
             bw = b16.width("0")
@@ -334,12 +339,12 @@ def draw_static(screen, F, page):
             paste(screen, row, top)
         row = Surface(W, 36)
         f14.draw(row, "reset_in", 6, 18, "ML", C_GREY, C_BG)
-        b20.draw(row, RESET_IN, 234, 18, "MR", C_YELLOW, C_BG)
+        b20.draw(row, CODEX_RESET_IN if codex else RESET_IN, 234, 18, "MR", C_YELLOW, C_BG)
         paste(screen, row, 203)
     else:
         lines = [("session_reset", "16:00", C_CYAN), ("weekly_reset", "Mi 23.12. 09:00", C_PINK),
                  ("status", "aktuell (vor 12 s)", C_WHITE), ("source", "ratelimit-header", C_GREY),
-                 ("ip", "192.168.1.42", C_GREY)]
+                 ("ip", "192.168.1.42", C_GREY), ("web_pin", "12345678", C_GREY)]
         for chunk in range(3):
             row = Surface(W, 36)
             for j in range(2):
@@ -368,7 +373,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     F = (Font(f"{font_dir}/IBMPlexMono-Regular.ttf", 14), Font(f"{font_dir}/IBMPlexMono-Regular.ttf", 12),
          Font(f"{font_dir}/IBMPlexMono-Bold.ttf", 16), Font(f"{font_dir}/IBMPlexMono-Bold.ttf", 20))
-    base = {p: Surface(W, H) for p in ("overview", "details")}
+    base = {p: Surface(W, H) for p in ("overview", "details", "codex")}
     for p, s in base.items():
         draw_static(s, F, p)
 
@@ -397,10 +402,11 @@ def main():
     # Standbilder: Katze liegt und wird gestreichelt
     lie_index = next(i for i in range(len(frames)) if i > lead_in + 50)
     frames[lie_index].save(f"{out}/cube-overview.png")
-    det = Surface(W, H)
-    det.p = [list(r) for r in base["details"].p]
-    scene.blit(det)  # Szene des letzten Frames (ohne Katze)
-    to_image(det).save(f"{out}/cube-details.png")
+    for page in ("details", "codex"):
+        still = Surface(W, H)
+        still.p = [list(r) for r in base[page].p]
+        scene.blit(still)  # Szene des letzten Frames (ohne Katze)
+        to_image(still).save(f"{out}/cube-{page}.png")
 
     pal_src = Image.new("RGB", (W * SCALE, H * SCALE * 3))
     for i, f in enumerate((frames[0], frames[lie_index], frames[len(frames) // 3])):

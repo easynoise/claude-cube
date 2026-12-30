@@ -20,7 +20,7 @@ Antworten und Kommentare bitte auf Deutsch.
 - Bauen: `pio run` · Flashen: `pio run -t upload` · Monitor: `pio device monitor -b 115200`
 - Die TFT_eSPI-Konfiguration steht komplett in den `build_flags` von `platformio.ini`
   (keine User_Setup.h). Die 2.x-API wird verwendet (`ledcSetup`/`ledcAttachPin`).
-- Wichtige Logzeilen im Monitor: `[usage] HTTP …`, `[probe] HTTP …`, `[touch] …`
+- Wichtige Logzeilen im Monitor: `[usage] HTTP …`, `[probe] HTTP …`, `[codex] HTTP …`, `[touch] …`
 
 ## Datenquelle (beide Wege inoffiziell)
 - Token: aus `claude setup-token` (`sk-ant-oat01-…`, 1 Jahr gültig, nur Inferenz-Scope).
@@ -33,6 +33,11 @@ Antworten und Kommentare bitte auf Deutsch.
   `max_tokens: 1`. Ausgewertet werden die Header `anthropic-ratelimit-unified-5h-utilization`,
   `-5h-reset`, `-7d-utilization` und `-7d-reset` (Utilization 0..1, Reset als Unix-Zeit).
   Abfrage alle 5 Minuten. Jede Abfrage verbraucht einen winzigen Teil des Limits.
+- Codex (optional): Der Würfel meldet sich per Geräte-Code selbst an (`codexLoop()`), wie das offene Codex-CLI.
+  Refresh-Token im NVS (`cxRef`), Access-Token (`cxAcc`) gilt etwa 10 Tage. Jedes Erneuern macht den alten
+  Refresh-Token ungültig, deshalb nie die Anmeldung eines PCs auf den Würfel kopieren und neue Tokens sofort speichern.
+- Tokens nie ins serielle Log, auf die Webseite oder in Fehlermeldungen schreiben.
+- `src/config.h` enthält Zugangsdaten: nie committen.
 - TLS wird mit Root-CAs aus `src/roots.h` geprüft. **Kein** `setInsecure()` verwenden.
 
 ## Code-Hinweise

@@ -5,10 +5,15 @@
 //  Datenquelle: GET https://api.anthropic.com/api/oauth/usage
 //  (inoffiziell, dasselbe Endpoint wie Claude Code /usage - kann sich aendern)
 //
+//  Optional: Codex-Nutzung im Wechsel mit Claude. Der Wuerfel meldet sich dafuer
+//  selbst an (Code auf dem Display) und fragt chatgpt.com direkt.
+//
+//  Einrichten: Setup-Portal, Webseite des Wuerfels im Heimnetz oder src/config.h
+//
 //  Bedienung (Touch-Taste oben auf dem Wuerfel):
 //    kurz tippen          -> Seite wechseln (Uebersicht / Details)
 //    ~1 s halten          -> Helligkeit durchschalten
-//    > 6 s halten         -> Setup-Portal (WLAN + Token neu eingeben)
+//    > 6 s halten         -> Setup-Portal (WLAN, Token, Codex)
 // =====================================================================
 #include <Arduino.h>
 #include <WiFi.h>
@@ -19,11 +24,37 @@
 #include <ArduinoJson.h>
 #include <TFT_eSPI.h>
 #include <time.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <mbedtls/base64.h>
 #include "roots.h"
 #include "fonts/PlexMono12.h"
 #include "fonts/PlexMono14.h"
 #include "fonts/PlexMonoBold16.h"
 #include "fonts/PlexMonoBold20.h"
+
+// Eigene Vorgaben (freiwillig): src/config.example.h nach src/config.h kopieren
+#if __has_include("config.h")
+#include "config.h"
+#endif
+#ifndef CFG_WIFI_SSID
+#define CFG_WIFI_SSID ""
+#endif
+#ifndef CFG_WIFI_PASS
+#define CFG_WIFI_PASS ""
+#endif
+#ifndef CFG_CLAUDE_TOKEN
+#define CFG_CLAUDE_TOKEN ""
+#endif
+#ifndef CFG_CODEX
+#define CFG_CODEX 0
+#endif
+#ifndef CFG_WEB_PIN
+#define CFG_WEB_PIN ""
+#endif
+#ifndef CFG_VIEW_S
+#define CFG_VIEW_S 8
+#endif
 
 // ---------- Hardware NM-TV-154 ----------
 #define PIN_BL        19   // Backlight, aktiv LOW (PWM)
@@ -38,6 +69,12 @@ static const char *USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 static const uint32_t POLL_MS    = 120000;  // alle 2 Minuten abfragen
 static const uint32_t RETRY_MS   = 30000;   // nach Netzwerkfehler
 static const uint32_t BACKOFF_MS = 600000;  // nach 429 (zu viele Anfragen)
+static const char *HOST_NAME = "claude-cube";           // http://claude-cube.local
+static const uint32_t CODEX_POLL_MS = 300000;           // Codex alle 5 Minuten
+// Anmeldung und Abfrage wie im offenen Codex-CLI (github.com/openai/codex)
+static const char *CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+static const char *CODEX_AUTH_URL  = "https://auth.openai.com";
+static const char *CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 static const uint8_t  BRIGHT_LEVELS[] = {255, 160, 90, 40, 12};
 
 // ---------- Farben ----------
@@ -60,27 +97,57 @@ TFT_eSprite row(&tft);     // eine Zeile unten (16 Bit, flimmerfrei)
 Preferences prefs;
 
 String  token;
+bool    codexOn = false;     // Codex anzeigen?
+String  cxRefresh, cxAccess, cxAccount;   // eigene Codex-Anmeldung des Wuerfels
+time_t  cxExpires = 0;
+String  webPin;              // Passwort der Webseite, steht auf der Detailseite
+uint8_t viewSec = 8;         // Wechsel zwischen Claude und Codex
 uint8_t brightIdx = 0;
 uint8_t page = 0;
 uint16_t touchThreshold = 0;
 float touchBase = 0;
 
-enum Status { ST_BOOT, ST_OK, ST_NET_ERR, ST_AUTH_ERR, ST_RATE, ST_NO_TOKEN, ST_PARSE };
+enum Status { ST_BOOT, ST_OK, ST_NET_ERR, ST_AUTH_ERR, ST_RATE, ST_NO_TOKEN, ST_PARSE, ST_LOGIN };
 Status status = ST_BOOT;
 int lastHttp = 0;
 
 struct Usage {
   bool   valid = false;
-  float  session = 0, weekly = 0;
+  float  session = 0, weekly = 0;   // < 0: kein Wert (Abo ohne dieses Limit)
   time_t sessionReset = 0, weeklyReset = 0;
   bool   hasOpus = false;
   float  opus = 0;
   time_t fetchedAt = 0;
-} usage;
+} usage, codexUsage;   // usage = Claude
 
 uint32_t lastFetchMs = 0, nextIntervalMs = 0;
 bool     fetchedOnce = false;
 bool     useProbe = false;   // true = Rate-Limit-Header statt Usage-API
+
+Status   codexStatus = ST_BOOT;
+int      codexHttp = 0;
+bool     showCodex = false;          // was gerade angezeigt wird
+uint32_t lastCodexMs = 0, codexIntervalMs = 0;
+bool     codexOnce = false;
+
+// Laufende Codex-Anmeldung (Geraete-Code)
+String   loginCode, loginId;         // loginCode leer = keine Anmeldung offen
+uint32_t loginStart = 0, loginPoll = 0, loginEveryMs = 5000, loginRetryMs = 0;
+uint8_t  loginTries = 0;             // nach 2 unbenutzten Codes (halbe Stunde) ist Schluss
+static const uint32_t LOGIN_MS = 14UL * 60000UL;   // Codes gelten 15 Minuten
+
+// Alles, was die Anzeige ueber den gerade sichtbaren Dienst wissen muss
+struct View {
+  const char  *name;
+  const Usage &u;
+  Status       st;
+  int          http;
+  uint16_t     colSession, colWeekly;
+};
+static View view() {
+  if (showCodex) return {"codex", codexUsage, codexStatus, codexHttp, C_GREEN, C_CYAN};
+  return {"claude", usage, status, lastHttp, C_CYAN, C_PINK};
+}
 
 // =====================================================================
 //  Hilfsfunktionen
@@ -153,13 +220,15 @@ static void useFont(TFT_eSPI &d, const uint8_t *f) {
 static int cursorX = 0;   // Position des blinkenden Cursors hinter dem Prompt
 
 static String statusTag(uint16_t &col) {
-  switch (status) {
+  const View v = view();
+  switch (v.st) {
     case ST_OK:       col = C_GREEN;  return "[ok]";
     case ST_NET_ERR:  col = C_ORANGE; return "[offline]";
-    case ST_AUTH_ERR: col = C_RED;    return "[" + String(lastHttp) + "]";
+    case ST_AUTH_ERR: col = C_RED;    return "[" + String(v.http) + "]";
     case ST_RATE:     col = C_ORANGE; return "[429]";
     case ST_NO_TOKEN: col = C_RED;    return "[setup]";
-    case ST_PARSE:    col = C_RED;    return (lastHttp > 0 && lastHttp != 200) ? "[" + String(lastHttp) + "]" : String("[err]");
+    case ST_PARSE:    col = C_RED;    return (v.http > 0 && v.http != 200) ? "[" + String(v.http) + "]" : String("[err]");
+    case ST_LOGIN:    col = C_ORANGE; return "[login]";
     default:          col = C_GREY;   return "[...]";
   }
 }
@@ -172,8 +241,9 @@ static void drawHeader() {
   tft.setTextColor(C_GREEN, C_BG);
   tft.drawString(">", 6, 13);
   tft.setTextColor(C_YELLOW, C_BG);
-  tft.drawString("claude --usage", 6 + 2 * cw, 13);
-  cursorX = 6 + 17 * cw;
+  String cmd = String(view().name) + " --usage";
+  tft.drawString(cmd, 6 + 2 * cw, 13);
+  cursorX = 6 + (3 + cmd.length()) * cw;
 
   uint16_t col;
   String tag = statusTag(col);
@@ -395,6 +465,7 @@ static uint16_t barColor(float v, uint16_t base) {
 // Balken als Text:  [#########-----]  67%
 static const int BAR_CELLS = 14;
 
+// v < 0: kein Wert vorhanden
 static void drawUsageRow(int y, const char *label, uint16_t labelCol, float v) {
   row.fillSprite(C_BG);
   useFont(row, PlexMono14);
@@ -404,7 +475,7 @@ static void drawUsageRow(int y, const char *label, uint16_t labelCol, float v) {
 
   useFont(row, PlexMonoBold16);
   int cw = row.textWidth("0");
-  int filled = usage.valid ? (int)(constrain(v, 0.0f, 100.0f) / 100.0f * BAR_CELLS + 0.5f) : 0;
+  int filled = v >= 0 ? (int)(constrain(v, 0.0f, 100.0f) / 100.0f * BAR_CELLS + 0.5f) : 0;
   String on, off;
   for (int i = 0; i < BAR_CELLS; i++) {
     if (i < filled) on += '#';
@@ -430,25 +501,28 @@ static void drawUsageRow(int y, const char *label, uint16_t labelCol, float v) {
   row.setTextDatum(MR_DATUM);
   row.setTextColor(C_WHITE, C_BG);
   String pct = "--%";
-  if (usage.valid) pct = String((int)(v + 0.5f)) + "%";
+  if (v >= 0) pct = String((int)(v + 0.5f)) + "%";
   row.drawString(pct, 234, 25);
   row.pushSprite(0, y);
 }
 
 static void drawResetRow() {
+  const View v = view();
+  // ohne 5-h-Fenster den Reset der Woche zeigen
+  bool week = v.u.valid && v.u.session < 0 && v.u.weeklyReset;
   row.fillSprite(C_BG);
   useFont(row, PlexMono14);
   row.setTextDatum(ML_DATUM);
   row.setTextColor(C_GREY, C_BG);
-  row.drawString("reset_in", 6, 18);
+  row.drawString(week ? "week_reset" : "reset_in", 6, 18);
   useFont(row, PlexMonoBold20);
   row.setTextDatum(MR_DATUM);
-  if (status == ST_AUTH_ERR || status == ST_NO_TOKEN) {
+  if (v.st == ST_AUTH_ERR || v.st == ST_NO_TOKEN) {
     row.setTextColor(C_RED, C_BG);
     row.drawString("token?", 234, 18);
   } else {
     row.setTextColor(C_YELLOW, C_BG);
-    row.drawString(fmtRemaining(usage.sessionReset), 234, 18);
+    row.drawString(fmtRemaining(week ? v.u.weeklyReset : v.u.sessionReset), 234, 18);
   }
   row.pushSprite(0, 203);
 }
@@ -456,28 +530,31 @@ static void drawResetRow() {
 // Detailseite: je zwei Zeilen in den Zeilen-Sprite zeichnen (flimmerfrei)
 static void drawDetails(bool clear) {
   if (clear) tft.fillRect(0, 131, 240, 4, C_BG);
-  struct Line { const char *k; String v; uint16_t c; } L[6];
+  const View v = view();
+  struct Line { const char *k; String v; uint16_t c; } L[7];
   int n = 0;
-  L[n++] = {"session_reset", fmtClock(usage.sessionReset, false), C_CYAN};
-  L[n++] = {"weekly_reset", fmtClock(usage.weeklyReset, true), C_PINK};
-  if (usage.hasOpus) L[n++] = {"opus_week", String((int)(usage.opus + 0.5f)) + "%", C_WHITE};
+  L[n++] = {"session_reset", fmtClock(v.u.sessionReset, false), v.colSession};
+  L[n++] = {"weekly_reset", fmtClock(v.u.weeklyReset, true), v.colWeekly};
+  if (v.u.hasOpus) L[n++] = {"opus_week", String((int)(v.u.opus + 0.5f)) + "%", C_WHITE};
   String st;
-  switch (status) {
+  switch (v.st) {
     case ST_OK: {
-      long age = (long)(time(nullptr) - usage.fetchedAt);
+      long age = (long)(time(nullptr) - v.u.fetchedAt);
       st = age < 60 ? "aktuell (vor " + String(age) + " s)" : "vor " + String(age / 60) + " min";
       break;
     }
-    case ST_NET_ERR:  st = "Netzfehler " + String(lastHttp); break;
-    case ST_AUTH_ERR: st = "Token ungueltig (" + String(lastHttp) + ")"; break;
+    case ST_NET_ERR:  st = "Netzfehler " + String(v.http); break;
+    case ST_AUTH_ERR: st = "Token ungueltig (" + String(v.http) + ")"; break;
     case ST_RATE:     st = "zu viele Anfragen"; break;
     case ST_NO_TOKEN: st = "kein Token"; break;
     case ST_PARSE:    st = "Antwort unlesbar"; break;
+    case ST_LOGIN:    st = "Anmeldung fehlt"; break;
     default:          st = "startet..."; break;
   }
-  L[n++] = {"status", st, (uint16_t)(status == ST_OK ? C_WHITE : C_ORANGE)};
-  L[n++] = {"source", useProbe ? "ratelimit-header" : "usage-api", C_GREY};
+  L[n++] = {"status", st, (uint16_t)(v.st == ST_OK ? C_WHITE : C_ORANGE)};
+  if (!v.u.hasOpus) L[n++] = {"source", showCodex ? "chatgpt.com" : useProbe ? "ratelimit-header" : "usage-api", C_GREY};
   L[n++] = {"ip", WiFi.isConnected() ? WiFi.localIP().toString() : String("kein WLAN"), C_GREY};
+  L[n++] = {"web_pin", webPin, C_GREY};   // Anmeldung auf der Webseite
 
   useFont(row, PlexMono12);
   for (int chunk = 0; chunk < 3; chunk++) {
@@ -496,18 +573,61 @@ static void drawDetails(bool clear) {
   }
 }
 
+// Drei freie Textzeilen statt der Balken (Codex-Anmeldung, Ersteinrichtung)
+static void drawHint(const String &a, const String &b, const String &big, const String &c) {
+  row.setTextDatum(MC_DATUM);
+  row.fillSprite(C_BG);
+  useFont(row, PlexMono12);
+  row.setTextColor(C_WHITE, C_BG);
+  row.drawString(a, 120, 9);
+  row.setTextColor(C_CYAN, C_BG);
+  row.drawString(b, 120, 26);
+  row.pushSprite(0, 132);
+  row.fillSprite(C_BG);
+  useFont(row, PlexMonoBold20);
+  row.setTextColor(C_YELLOW, C_BG);
+  row.drawString(big, 120, 18);
+  row.pushSprite(0, 168);
+  row.fillSprite(C_BG);
+  useFont(row, PlexMono12);
+  row.setTextColor(C_GREY, C_BG);
+  row.drawString(c, 120, 18);
+  row.pushSprite(0, 203);
+}
+
+static bool drawHints() {
+  if (token.isEmpty() && !codexOn) {
+    drawHint("Im Browser einrichten:", "http://" + WiFi.localIP().toString(), webPin, "PIN fuer die Webseite");
+    return true;
+  }
+  if (!showCodex || codexStatus != ST_LOGIN) return false;
+  if (loginCode.length()) {
+    uint32_t used = (millis() - loginStart) / 60000;
+    drawHint("Am Handy oder PC oeffnen:", "auth.openai.com/codex/device", loginCode, "gilt noch " + String(used < 14 ? 14 - used : 0) + " min");
+  } else if (loginTries >= 2) {
+    drawHint("Codex nicht angemeldet", "Neuer Code: im Browser", "", "http://" + WiFi.localIP().toString());
+  } else {
+    drawHint("Codex-Anmeldung", "hole Code...", "", codexHttp && codexHttp != 200 ? "Fehler " + String(codexHttp) + ", neuer Versuch" : String(""));
+  }
+  return true;
+}
+
 static void drawLower() {
+  const View v = view();
+  const Usage &u = v.u;
   static int8_t lastPage = -1;
   static bool lastOpus = false;
-  if (page == 0) {
-    drawUsageRow(132, "session", C_CYAN, usage.session);
-    drawUsageRow(168, "weekly", C_PINK, usage.weekly);
+  if (page == 0 && drawHints()) {
+  } else if (page == 0) {
+    bool noLimit = u.valid && u.session < 0;   // manche Abos haben kein 5-h-Limit
+    drawUsageRow(132, noLimit ? "session (kein limit)" : "session", v.colSession, u.valid ? u.session : -1);
+    drawUsageRow(168, "weekly", v.colWeekly, u.valid ? u.weekly : -1);
     drawResetRow();
   } else {
-    drawDetails(lastPage != page || lastOpus != usage.hasOpus);
+    drawDetails(lastPage != page || lastOpus != u.hasOpus);
   }
   lastPage = page;
-  lastOpus = usage.hasOpus;
+  lastOpus = u.hasOpus;
 }
 
 static void drawMessage(const char *title, const String &l1, const String &l2 = "", const String &l3 = "") {
@@ -526,7 +646,7 @@ static void drawMessage(const char *title, const String &l1, const String &l2 = 
 }
 
 // =====================================================================
-//  Setup-Portal (WLAN + Token)
+//  Setup-Portal (WLAN, Token, Codex)
 // =====================================================================
 static void onPortalStart(WiFiManager *) {
   drawMessage("Einrichtung", String("WLAN: ") + AP_NAME, String("Passwort: ") + AP_PASS, "dann 192.168.4.1 oeffnen");
@@ -535,12 +655,21 @@ static void onPortalStart(WiFiManager *) {
 static bool runWifiManager(bool forcePortal) {
   WiFiManager wm;
   WiFiManagerParameter tokenParam("token", "Claude-Token (aus 'claude setup-token', leer = behalten)", "", 260);
+  wm.setDebugOutput(false);   // sonst koennten Eingaben im seriellen Log landen
+  WiFiManagerParameter tokenHelp("<p>Claude und Codex kannst du auch sp&auml;ter einrichten. Sobald der W&uuml;rfel im WLAN ist, "
+                                 "&ouml;ffne <b>http://claude-cube.local</b>, dort steht Schritt f&uuml;r Schritt, wie du an den Token kommst.</p>");
+  wm.addParameter(&tokenHelp);
   wm.addParameter(&tokenParam);
+  WiFiManagerParameter codexParam("codex", "Codex anzeigen (Anmeldung danach per Code auf dem Display)", "1", 2,
+                                  codexOn ? "type=\"checkbox\" checked" : "type=\"checkbox\"", WFM_LABEL_AFTER);
+  wm.addParameter(&codexParam);
+  bool saved = false;
+  wm.setSaveParamsCallback([&saved]() { saved = true; });
   wm.setAPCallback(onPortalStart);
   wm.setConnectTimeout(20);
   wm.setTitle("Claude Cube");
-  if (forcePortal) wm.setConfigPortalTimeout(0);
-  else             wm.setConfigPortalTimeout(300);
+  // bei der Ersteinrichtung offen lassen; sonst nach 5 min neu versuchen (z. B. Router war aus)
+  wm.setConfigPortalTimeout(forcePortal || !wm.getWiFiIsSaved() ? 0 : 300);
   bool ok = forcePortal ? wm.startConfigPortal(AP_NAME, AP_PASS)
                         : wm.autoConnect(AP_NAME, AP_PASS);
   String t = String(tokenParam.getValue());
@@ -548,6 +677,10 @@ static bool runWifiManager(bool forcePortal) {
   if (t.length() > 20) {
     token = t;
     prefs.putString("token", token);
+  }
+  if (saved) {
+    codexOn = String(codexParam.getValue()) == "1";
+    prefs.putBool("codex", codexOn);
   }
   return ok;
 }
@@ -560,7 +693,7 @@ static bool runWifiManager(bool forcePortal) {
 //         die Rate-Limit-Header der Antwort auslesen.
 // =====================================================================
 static float headerPercent(const String &v) {
-  if (v.isEmpty()) return 0;
+  if (v.isEmpty()) return -1;   // Abo ohne dieses Limit
   float f = v.toFloat();
   return f <= 1.0f ? f * 100.0f : f;   // Header liefert 0..1
 }
@@ -636,9 +769,9 @@ static void fetchUsage() {
       status = ST_PARSE;
     } else {
       JsonObject fh = doc["five_hour"], sd = doc["seven_day"], op = doc["seven_day_opus"];
-      usage.session      = fh["utilization"] | 0.0f;
+      usage.session      = fh["utilization"] | -1.0f;
       usage.sessionReset = parseIso(fh["resets_at"].as<const char *>());
-      usage.weekly       = sd["utilization"] | 0.0f;
+      usage.weekly       = sd["utilization"] | -1.0f;
       usage.weeklyReset  = parseIso(sd["resets_at"].as<const char *>());
       usage.hasOpus      = !op.isNull() && !op["utilization"].isNull();
       usage.opus         = op["utilization"] | 0.0f;
@@ -666,6 +799,450 @@ static void fetchUsage() {
   http.end();
   Serial.printf("[usage] HTTP %d  session=%.0f%% weekly=%.0f%%  heap=%u\n",
                 code, usage.session, usage.weekly, ESP.getFreeHeap());
+}
+
+// =====================================================================
+//  Codex: Anmeldung per Geraete-Code, Token erneuern, Nutzung abfragen
+//  Der Wuerfel hat eine eigene Anmeldung. Die auf dem PC bleibt unberuehrt,
+//  denn jedes Erneuern macht den alten Refresh-Token ungueltig.
+// =====================================================================
+static int codexHttpCall(const String &url, const char *type, const String &body, String &out) {
+  WiFiClientSecure client;
+  client.setCACert(ROOT_CAS);
+  client.setTimeout(15);
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!http.begin(client, url)) return -1;
+  http.setUserAgent("claude-cube/1.0");
+  http.addHeader("Accept", "application/json");
+  int code;
+  if (type) {
+    http.addHeader("Content-Type", type);
+    code = http.POST(body);
+  } else {
+    http.addHeader("Authorization", "Bearer " + cxAccess);
+    if (cxAccount.length()) http.addHeader("ChatGPT-Account-Id", cxAccount);
+    code = http.GET();
+  }
+  if (code > 0) out = http.getString();
+  http.end();
+  return code;
+}
+
+static String urlEncode(const String &s) {
+  String o;
+  char hex[4];
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = s[i];
+    if (isalnum(c) || strchr("-_.~", c)) { o += (char)c; continue; }
+    snprintf(hex, sizeof(hex), "%%%02X", c);
+    o += hex;
+  }
+  return o;
+}
+
+static void codexForget() {
+  cxRefresh = cxAccess = cxAccount = "";
+  cxExpires = 0;
+  prefs.remove("cxRef");
+  prefs.remove("cxAcc");
+  codexUsage = Usage();
+  loginCode = "";
+  loginTries = 0;
+  loginRetryMs = 0;
+  codexOnce = false;
+  codexHttp = 0;
+  codexStatus = ST_LOGIN;
+}
+
+// Ablaufzeit und Konto stehen im mittleren Teil des Access-Tokens (JWT)
+static void codexReadAccess() {
+  cxExpires = 0;
+  cxAccount = "";
+  int a = cxAccess.indexOf('.'), b = cxAccess.indexOf('.', a + 1);
+  if (a < 0 || b < 0) return;
+  String p = cxAccess.substring(a + 1, b);
+  p.replace('-', '+');
+  p.replace('_', '/');
+  while (p.length() % 4) p += '=';
+  size_t cap = p.length() * 3 / 4 + 1, len = 0;
+  unsigned char *buf = (unsigned char *)malloc(cap);
+  if (!buf) return;
+  if (mbedtls_base64_decode(buf, cap, &len, (const unsigned char *)p.c_str(), p.length()) == 0) {
+    JsonDocument filter, doc;
+    filter["exp"] = true;
+    filter["https://api.openai.com/auth"]["chatgpt_account_id"] = true;
+    if (!deserializeJson(doc, (const char *)buf, len, DeserializationOption::Filter(filter))) {
+      cxExpires = (time_t)(doc["exp"] | (int64_t)0);
+      cxAccount = doc["https://api.openai.com/auth"]["chatgpt_account_id"] | "";
+    }
+  }
+  free(buf);
+}
+
+// Antwort von /oauth/token uebernehmen. Zuerst sichern, denn der alte Refresh-Token ist verbraucht.
+static bool codexStoreTokens(const String &body) {
+  JsonDocument filter, doc;
+  filter["access_token"] = filter["refresh_token"] = true;
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+  String ref = doc["refresh_token"] | "", acc = doc["access_token"] | "";
+  if (acc.isEmpty()) return false;
+  if (ref.length()) {
+    cxRefresh = ref;
+    if (!prefs.putString("cxRef", cxRefresh)) Serial.println("[codex] Refresh-Token nicht gespeichert!");
+  }
+  cxAccess = acc;
+  prefs.putString("cxAcc", cxAccess);
+  codexReadAccess();
+  return cxRefresh.length() > 0;
+}
+
+// Status fuer Fehler ohne gueltige Antwort
+static Status httpError(int code) { return code == 429 ? ST_RATE : code > 0 && code < 500 ? ST_PARSE : ST_NET_ERR; }
+
+// Ist der Refresh-Token endgueltig verbraucht? Nur dann ist eine neue Anmeldung noetig (wie im Codex-CLI)
+static bool codexLoginDead(int code, const String &body) {
+  if (code == 401) return true;
+  if (code != 400) return false;
+  for (const char *e : {"invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"})
+    if (body.indexOf(e) >= 0) return true;
+  return false;
+}
+
+static bool codexRefreshTokens() {
+  String out;
+  codexHttp = codexHttpCall(String(CODEX_AUTH_URL) + "/oauth/token", "application/json",
+                            String("{\"client_id\":\"") + CODEX_CLIENT_ID +
+                            "\",\"grant_type\":\"refresh_token\",\"refresh_token\":\"" + cxRefresh + "\"}", out);
+  Serial.printf("[codex] Token erneuern: HTTP %d\n", codexHttp);
+  if (codexHttp == 200 && codexStoreTokens(out)) return true;
+  if (codexLoginDead(codexHttp, out)) codexForget();
+  else codexStatus = httpError(codexHttp);
+  return false;
+}
+
+static void codexRequestCode() {
+  String out;
+  int code = codexHttpCall(String(CODEX_AUTH_URL) + "/api/accounts/deviceauth/usercode", "application/json",
+                           String("{\"client_id\":\"") + CODEX_CLIENT_ID + "\"}", out);
+  JsonDocument doc;
+  codexHttp = code;
+  loginRetryMs = millis() + 60000;
+  if (code == 200 && !deserializeJson(doc, out)) {
+    loginId = doc["device_auth_id"] | "";
+    loginCode = doc["user_code"] | "";
+    long sec = doc["interval"].as<String>().toInt();   // kommt als Text
+    loginEveryMs = constrain(sec, 5L, 60L) * 1000UL;
+    loginStart = loginPoll = millis();
+    loginTries++;
+  }
+  Serial.printf("[codex] Anmeldecode holen: HTTP %d\n", code);
+}
+
+static void codexPollLogin() {
+  JsonDocument req, doc;
+  String body, out;
+  req["device_auth_id"] = loginId;
+  req["user_code"] = loginCode;
+  serializeJson(req, body);
+  int code = codexHttpCall(String(CODEX_AUTH_URL) + "/api/accounts/deviceauth/token", "application/json", body, out);
+  if (code == 429) loginEveryMs = min(loginEveryMs * 2, (uint32_t)60000);
+  if (code != 200 && code != 403 && code != 404) Serial.printf("[codex] Warten auf Anmeldung: HTTP %d\n", code);
+  if (code != 200 || deserializeJson(doc, out)) return;   // 403/404 = noch nicht bestaetigt
+  String ac = doc["authorization_code"] | "", cv = doc["code_verifier"] | "";
+  loginCode = "";
+  out = "";
+  code = codexHttpCall(String(CODEX_AUTH_URL) + "/oauth/token", "application/x-www-form-urlencoded",
+                       "grant_type=authorization_code&code=" + urlEncode(ac) +
+                       "&redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback&client_id=" + CODEX_CLIENT_ID +
+                       "&code_verifier=" + urlEncode(cv), out);
+  bool ok = code == 200 && codexStoreTokens(out);
+  Serial.printf("[codex] Anmeldung: HTTP %d, %s\n", code, ok ? "ok" : "fehlgeschlagen");
+  if (ok) {
+    loginTries = 0;
+    codexOnce = false;
+    codexStatus = ST_BOOT;
+  }
+}
+
+static void codexReadWindow(JsonObjectConst w) {
+  if (w.isNull() || w["used_percent"].isNull()) return;
+  bool week = (w["limit_window_seconds"] | 0L) > 86400L;
+  (week ? codexUsage.weekly : codexUsage.session) = w["used_percent"].as<float>();
+  (week ? codexUsage.weeklyReset : codexUsage.sessionReset) = (time_t)(w["reset_at"] | (int64_t)0);
+}
+
+static void fetchCodex() {
+  if (!timeValid()) { codexStatus = ST_NET_ERR; codexHttp = -100; return; }
+  // rechtzeitig erneuern, damit kein Ausfall entsteht (Access-Token gilt etwa 10 Tage)
+  bool renewed = false;
+  if (cxAccess.isEmpty() || (cxExpires && cxExpires - time(nullptr) < 86400)) {
+    if (codexRefreshTokens()) renewed = true;
+    else if (cxAccess.isEmpty() || cxExpires <= time(nullptr)) return;   // sonst reicht der alte noch
+  }
+  String out;
+  codexHttp = codexHttpCall(CODEX_USAGE_URL, nullptr, "", out);
+  if (codexHttp == 401 && !renewed) {
+    if (!codexRefreshTokens()) return;
+    codexHttp = codexHttpCall(CODEX_USAGE_URL, nullptr, "", out);
+  }
+  JsonDocument filter, doc;
+  filter["rate_limit"] = true;
+  if (codexHttp == 200 && !deserializeJson(doc, out, DeserializationOption::Filter(filter)) && !doc["rate_limit"].isNull()) {
+    codexUsage = Usage();
+    codexUsage.session = codexUsage.weekly = -1;
+    codexReadWindow(doc["rate_limit"]["primary_window"]);
+    codexReadWindow(doc["rate_limit"]["secondary_window"]);
+    codexUsage.fetchedAt = time(nullptr);
+    codexUsage.valid = true;
+    codexStatus = ST_OK;
+  } else if (codexHttp == 401 || codexHttp == 403) {
+    codexStatus = ST_AUTH_ERR;
+  } else {
+    codexStatus = codexHttp == 200 ? ST_PARSE : httpError(codexHttp);
+  }
+  Serial.printf("[codex] HTTP %d  session=%.0f%% weekly=%.0f%%  heap=%u min=%u\n",
+                codexHttp, codexUsage.session, codexUsage.weekly, ESP.getFreeHeap(), ESP.getMinFreeHeap());
+}
+
+// Einen Schritt weiter, je nachdem was gerade ansteht. true = neue Werte geholt
+static bool codexLoop() {
+  uint32_t now = millis();
+  if (cxRefresh.length()) {
+    if (codexOnce && now - lastCodexMs < codexIntervalMs) return false;
+    fetchCodex();
+    codexOnce = true;
+    lastCodexMs = millis();
+    codexIntervalMs = codexStatus == ST_OK ? CODEX_POLL_MS
+                    : codexStatus == ST_NET_ERR ? RETRY_MS : BACKOFF_MS;
+    return codexStatus == ST_OK;
+  }
+  codexStatus = ST_LOGIN;
+  if (!timeValid()) return false;   // ohne Uhrzeit keine TLS-Pruefung
+  if (loginCode.length()) {
+    if (now - loginStart >= LOGIN_MS) {
+      loginCode = "";
+      Serial.println("[codex] Anmeldecode abgelaufen");
+    }
+    else if (now - loginPoll >= loginEveryMs) { codexPollLogin(); loginPoll = millis(); }
+  } else if (loginTries < 2 && (!loginRetryMs || (int32_t)(now - loginRetryMs) >= 0)) {
+    codexRequestCode();
+  }
+  return false;
+}
+
+// =====================================================================
+//  Webseite des Wuerfels: Status und Einstellungen
+//  Anmeldung mit der PIN von der Detailseite
+// =====================================================================
+WebServer web(80);
+String    webKey;       // schuetzt Formulare vor fremden Seiten
+String    webSession;   // Cookie nach richtiger PIN, gilt bis zum Neustart
+uint8_t   webFails = 0;
+uint32_t  webLockMs = 0;
+
+#define WEB_HEAD "<!DOCTYPE html><html lang=\"de\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">" \
+  "<title>Claude Cube</title><style>body{font:16px system-ui;max-width:32em;margin:auto;padding:1em;background:#101014;color:#eee}" \
+  "h1{font-size:1.4em}section{background:#1c1c24;border-radius:8px;padding:1em;margin:1em 0}h2{margin-top:0;font-size:1.1em}" \
+  "label{display:block;margin:.8em 0}input:not([type=checkbox]),select{width:100%;box-sizing:border-box;padding:.6em;font-size:1em}" \
+  "button{padding:.7em 1em;font-size:1em}a{color:#5bf}b.c{font-size:1.6em;color:#fd0}li{margin:.6em 0}code{background:#000;padding:.15em .4em;border-radius:4px;user-select:all}li code{display:inline-block;margin:.2em 0;overflow-wrap:anywhere}summary{cursor:pointer;color:#5bf}</style><h1>Claude Cube</h1>"
+
+static void webSend(int code, const String &html) {
+  web.sendHeader("Cache-Control", "no-store");
+  web.sendHeader("X-Frame-Options", "DENY");
+  web.send(code, "text/html", html);
+}
+
+static void webLoginPage(int code, const char *note) {
+  webSend(code, String(F(WEB_HEAD "<section><h2>Anmelden</h2><p>Tippe kurz oben auf den W&uuml;rfel. In der Zeile <b>web_pin</b> steht eine Zahl, die gib hier ein."
+                         "<form method=\"post\" action=\"/login\"><label>PIN vom Display<input name=\"pin\" maxlength=\"64\" autocomplete=\"off\" autofocus></label>"
+                         "<button>Anmelden</button></form><p>")) + note + "</section></html>");
+}
+
+static void webLogin() {
+  if (webFails >= 10 && millis() - webLockMs < 60000) { webLoginPage(429, "Zu viele Versuche. Bitte eine Minute warten."); return; }
+  String pin = web.arg("pin");
+  pin.trim();
+  if (pin != webPin) {
+    if (webFails < 10) webFails++;
+    webLockMs = millis();
+    delay(300);   // Ausprobieren bremsen
+    webLoginPage(403, "Die PIN stimmt nicht.");
+    return;
+  }
+  webFails = 0;
+  web.sendHeader("Set-Cookie", "cube=" + webSession + "; HttpOnly; SameSite=Strict; Path=/");
+  web.sendHeader("Location", "/");
+  web.send(303);
+}
+
+static bool webAllowed(bool post) {
+  if (web.header("Cookie").indexOf("cube=" + webSession) < 0) {
+    webLoginPage(post ? 403 : 200, "");
+    return false;
+  }
+  if (post && web.arg("k") != webKey) { web.send(403, "text/plain", "Seite neu laden"); return false; }
+  return true;
+}
+
+static String webPercent(const Usage &u) {
+  if (!u.valid) return "noch keine Werte";
+  return (u.session < 0 ? String("5 Stunden: kein Limit") : "5 Stunden: " + String((int)(u.session + 0.5f)) + " %") +
+         ", Woche: " + (u.weekly < 0 ? String("--") : String((int)(u.weekly + 0.5f)) + " %");
+}
+
+static int codexState();
+
+static void webPage() {
+  if (!webAllowed(false)) return;
+  String h;
+  h.reserve(5200);
+  h = F(WEB_HEAD);
+  String k = "<input type=\"hidden\" name=\"k\" value=\"" + webKey + "\">";
+  h += "<section><h2>Nutzung</h2><p>Claude: " + (token.isEmpty() ? String("kein Token") : webPercent(usage)) +
+       "<p>Codex: " + (!codexOn ? String("aus") : cxRefresh.isEmpty() ? String("nicht angemeldet") : webPercent(codexUsage)) + "</section>";
+  // Eigenes Formular, damit ein neuer Token die uebrigen Einstellungen nicht anfasst
+  h += token.isEmpty() ? F("<section><h2>Claude-Anmeldung</h2>") : F("<section><h2>Claude-Anmeldung</h2><p>Token ist gespeichert.<details><summary>Token &auml;ndern</summary>");
+  h += F("<p>Du brauchst dazu einen PC oder Mac und ein Claude-Abo (Pro oder Max)."
+         "<ol><li>&Ouml;ffne auf dem PC das Terminal. Unter Windows: Start-Taste, <b>PowerShell</b> tippen, Enter."
+         "<li>Nur wenn Claude Code noch fehlt, installieren und danach ein neues Terminal &ouml;ffnen:<br>"
+         "Windows: <code>irm https://claude.ai/install.ps1 | iex</code><br>"
+         "Mac und Linux: <code>curl -fsSL https://claude.ai/install.sh | bash</code>"
+         "<li>Diesen Befehl eingeben:<br><code>claude setup-token</code>"
+         "<li>Der Browser &ouml;ffnet sich. Melde dich an und best&auml;tige."
+         "<li>Im Terminal steht jetzt ein langer Token, er beginnt mit <code>sk-ant-oat01-</code>. Kopiere ihn ganz, ohne Leerzeichen und Zeilenumbruch. Er wird nur einmal angezeigt."
+         "<li>Hier einf&uuml;gen und speichern:</ol>");
+  h += "<form method=\"post\" action=\"/claude\">" + k +
+       "<label>Claude-Token<input type=\"password\" name=\"token\" maxlength=\"300\" autocomplete=\"off\"></label><button>Token speichern</button></form>"
+       "<p>Der Token gilt 1 Jahr. Behandle ihn wie ein Passwort.";
+  if (token.length())
+    h += "<form onsubmit=\"return confirm('Claude-Token wirklich l&ouml;schen?')\" method=\"post\" action=\"/claude\">" + k + "<input type=\"hidden\" name=\"del\" value=\"1\"><button>Token l&ouml;schen</button></form></details>";
+  h += F("</section>");
+  String codexForm = "<form method=\"post\" action=\"/codex\">" + k + "<button>";
+  h += F("<section><h2>Codex-Anmeldung</h2>");
+  if (!codexOn) {
+    h += "<p>Du brauchst ein ChatGPT-Konto mit Codex." + codexForm + "Mit Codex anmelden</button></form>";
+  } else if (cxRefresh.length()) {
+    codexForm.replace("<form ", "<form onsubmit=\"return confirm('Die jetzige Codex-Anmeldung wird gel&ouml;scht. Fortfahren?')\" ");
+    h += "<p>Angemeldet. Du musst nichts weiter tun.<details><summary>Neu anmelden</summary>" + codexForm + "Anmeldung l&ouml;schen und neu anmelden</button></form></details>";
+  } else if (loginCode.length()) {
+    h += "<ol><li>Diesen Code kopieren:<br><b class=\"c\"><code>" + loginCode + "</code></b>"
+         "<li><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://auth.openai.com/codex/device\">Hier klicken und bei OpenAI anmelden</a>, dann den Code dort eingeben."
+         "<li>Fertig. Der W&uuml;rfel &uuml;bernimmt die Anmeldung von selbst, diese Seite aktualisiert sich.</ol>"
+         "<p>Nimmt OpenAI den Code nicht an, erlaube in ChatGPT unter Einstellungen, Sicherheit die Anmeldung per Ger&auml;tecode.";
+  } else if (loginTries < 2) {
+    h += F("<p>Code wird geholt...");
+  } else {
+    h += codexForm + "Neuen Code holen</button></form>";
+  }
+  h += F("</section>");
+  h += "<section><h2>Einstellungen</h2><form method=\"post\" action=\"/save\">" + k +
+       "<label><input type=\"checkbox\" name=\"codex\" value=\"1\"" + (codexOn ? " checked" : "") + "> Codex anzeigen</label>"
+       "<label>Wechsel nach Sekunden<input type=\"number\" name=\"view\" min=\"3\" max=\"120\" value=\"" + String(viewSec) + "\"></label>"
+       "<label>Helligkeit<select name=\"bri\">";
+  static const char *B[] = {"sehr hell", "hell", "mittel", "dunkel", "sehr dunkel"};
+  for (uint8_t i = 0; i < sizeof(BRIGHT_LEVELS); i++)
+    h += "<option value=\"" + String(i) + "\"" + (i == brightIdx ? " selected" : "") + ">" + B[i] + "</option>";
+  h += F("</select></label><button>Speichern</button></form></section>"
+         "<p>WLAN &auml;ndern: Taste am W&uuml;rfel &uuml;ber 6 Sekunden halten.");
+  // Seite neu laden, sobald sich bei der Codex-Anmeldung etwas tut oder nach einem Neustart die PIN fehlt (nicht, waehrend jemand einen Token eintippt)
+  h += "<script>let s='" + String(codexState()) + "';if(s=='1'||s=='2')setInterval(()=>fetch('/state').then(r=>r.text()).then(t=>{"
+       "if(t!=s&&!document.querySelector('[name=token]').value)location.reload()}).catch(()=>{}),4000)</script>";
+  h += F("</html>");
+  webSend(200, h);
+}
+
+// 0 = aus, 1 = wartet auf Code, 2 = Code da, 3 = angemeldet
+static int codexState() { return !codexOn ? 0 : cxRefresh.length() ? 3 : loginCode.length() ? 2 : 1; }
+
+static void webBack() {
+  web.sendHeader("Location", "/");
+  web.send(303);
+}
+
+static void webClaude() {
+  if (!webAllowed(true)) return;
+  bool del = web.hasArg("del");
+  String t = web.arg("token");
+  for (const char *w : {" ", "\r", "\n", "\t"}) t.replace(w, "");   // beim Kopieren aus dem Terminal umgebrochen
+  if (!del && !t.startsWith("sk-ant-")) {
+    webSend(400, F(WEB_HEAD "<section><p>Das ist kein Claude-Token. Er beginnt mit <code>sk-ant-oat01-</code>.<p><a href=\"/\">Zur&uuml;ck</a></section></html>"));
+    return;
+  }
+  token = del ? String("") : t;
+  prefs.putString("token", token);
+  usage = Usage();
+  useProbe = fetchedOnce = false;
+  status = token.isEmpty() ? ST_NO_TOKEN : ST_BOOT;
+  webBack();
+}
+
+static void webSave() {
+  if (!webAllowed(true)) return;
+  bool on = web.hasArg("codex");
+  if (on != codexOn) {
+    codexOn = on;
+    prefs.putBool("codex", codexOn);
+    loginTries = 0;
+    loginRetryMs = 0;
+    loginCode = "";
+  }
+  if (web.arg("view").length()) {
+    viewSec = constrain(web.arg("view").toInt(), 3L, 120L);
+    prefs.putUChar("view", viewSec);
+  }
+  if (web.arg("bri").length()) {
+    brightIdx = constrain(web.arg("bri").toInt(), 0L, (long)sizeof(BRIGHT_LEVELS) - 1);
+    prefs.putUChar("bri", brightIdx);
+    setBacklight();
+  }
+  webBack();
+}
+
+static void webCodex() {
+  if (!webAllowed(true)) return;
+  codexOn = true;
+  prefs.putBool("codex", true);
+  codexForget();
+  webBack();
+}
+
+static String randomHex() {
+  char b[33];
+  for (int i = 0; i < 4; i++) snprintf(b + i * 8, 9, "%08lx", (unsigned long)esp_random());
+  return b;
+}
+
+static void webBegin() {
+  webKey = randomHex();
+  webSession = randomHex();
+  static const char *headers[] = {"Cookie"};
+  web.collectHeaders(headers, 1);
+  web.on("/login", HTTP_POST, webLogin);
+  web.on("/", HTTP_GET, webPage);
+  web.on("/claude", HTTP_POST, webClaude);
+  web.on("/save", HTTP_POST, webSave);
+  web.on("/codex", HTTP_POST, webCodex);
+  web.on("/state", HTTP_GET, []() { if (webAllowed(false)) web.send(200, "text/plain", String(codexState())); });
+  web.begin();
+  if (MDNS.begin(HOST_NAME)) MDNS.addService("http", "tcp", 80);
+}
+
+// Vorgaben aus config.h einmal uebernehmen (erst wieder, wenn sie sich aendern)
+static void applyConfig() {
+  const char *all = CFG_WIFI_SSID "\n" CFG_WIFI_PASS "\n" CFG_CLAUDE_TOKEN "\n";
+  uint32_t hash = 2166136261u ^ (CFG_CODEX ? 1 : 0) ^ ((uint32_t)CFG_VIEW_S << 8);
+  for (const char *p = all; *p; p++) hash = (hash ^ (uint8_t)*p) * 16777619u;
+  if (prefs.getUInt("cfg", 0) == hash) return;
+  if (strlen(CFG_CLAUDE_TOKEN)) { token = CFG_CLAUDE_TOKEN; prefs.putString("token", token); }
+  if (CFG_CODEX) { codexOn = true; prefs.putBool("codex", true); }
+  viewSec = constrain(CFG_VIEW_S, 3, 120);
+  prefs.putUChar("view", viewSec);
+  if (strlen(CFG_WIFI_SSID)) {
+    WiFi.begin(CFG_WIFI_SSID, CFG_WIFI_PASS);   // merkt sich der ESP32 selbst
+    for (int i = 0; i < 80 && !WiFi.isConnected(); i++) delay(250);
+  }
+  prefs.putUInt("cfg", hash);
 }
 
 // =====================================================================
@@ -706,6 +1283,7 @@ static void handleTouch() {
     down = false;
     uint32_t d = millis() - tStart;
     if (portalHint) {
+      web.stop();   // Port 80 gehoert jetzt dem Portal
       runWifiManager(true);
       ESP.restart();
     } else if (d >= 800) {
@@ -733,6 +1311,12 @@ void setup() {
   prefs.begin("cube", false);
   brightIdx = prefs.getUChar("bri", 0) % sizeof(BRIGHT_LEVELS);
   token = prefs.getString("token", "");
+  codexOn = prefs.getBool("codex", false);
+  cxRefresh = prefs.getString("cxRef", "");
+  cxAccess = prefs.getString("cxAcc", "");
+  codexReadAccess();
+  viewSec = constrain(prefs.getUChar("view", CFG_VIEW_S), 3, 120);
+  webPin = strlen(CFG_WEB_PIN) ? String(CFG_WEB_PIN) : prefs.getString("pin", "");
 
   tft.init();
   tft.setRotation(0);
@@ -748,10 +1332,18 @@ void setup() {
   calibrateTouch();
   drawMessage("Claude Cube", "Verbinde mit WLAN...");
 
+  WiFi.setHostname(HOST_NAME);
   WiFi.mode(WIFI_STA);
-  bool ok = runWifiManager(token.isEmpty());
-  if (!ok || token.isEmpty()) {
-    drawMessage("Claude Cube", "Kein WLAN / Token", "Neustart...");
+  if (webPin.isEmpty()) {            // erst mit aktivem Funk liefert esp_random echten Zufall
+    char pin[9];
+    snprintf(pin, sizeof(pin), "%08lu", (unsigned long)(esp_random() % 100000000UL));
+    webPin = pin;
+    prefs.putString("pin", webPin);
+  }
+  applyConfig();
+  bool ok = runWifiManager(false);   // Portal oeffnet sich, wenn kein WLAN bekannt ist
+  if (!ok) {
+    drawMessage("Claude Cube", "Kein WLAN", "Neustart...");
     delay(3000);
     ESP.restart();
   }
@@ -761,6 +1353,9 @@ void setup() {
   configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
   for (int i = 0; i < 40 && !timeValid(); i++) delay(250);
 
+  webBegin();
+  showCodex = token.isEmpty() && codexOn;
+  if (token.isEmpty()) status = ST_NO_TOKEN;
   tft.fillScreen(C_BG);
   drawHeader();
   drawScene(0);
@@ -771,9 +1366,10 @@ void loop() {
   static uint32_t frame = 0, lastAnim = 0, lastLower = 0;
   static Status shownStatus = ST_BOOT;
   handleTouch();
+  web.handleClient();
 
   uint32_t now = millis();
-  if (WiFi.isConnected() && (!fetchedOnce || now - lastFetchMs >= nextIntervalMs)) {
+  if (WiFi.isConnected() && !token.isEmpty() && (!fetchedOnce || now - lastFetchMs >= nextIntervalMs)) {
     fetchUsage();
     fetchedOnce = true;
     lastFetchMs = millis();
@@ -781,12 +1377,31 @@ void loop() {
                    : status == ST_AUTH_ERR ? BACKOFF_MS : RETRY_MS;
     drawLower();
     startCat();   // nach jeder Abfrage kommt die Katze vorbei
-  } else if (!WiFi.isConnected() && status != ST_NET_ERR) {
-    status = ST_NET_ERR;
-    lastHttp = -2;
+  }
+  if (WiFi.isConnected() && codexOn && codexLoop()) {
+    drawLower();
+    startCat();
+  }
+  if (!WiFi.isConnected()) {
+    if (!token.isEmpty()) { status = ST_NET_ERR; lastHttp = -2; }
+    if (cxRefresh.length()) {
+      if (codexStatus == ST_OK) codexIntervalMs = RETRY_MS;   // nach dem Ausfall nicht erst 5 min warten
+      codexStatus = ST_NET_ERR;
+      codexHttp = -2;
+    }
   }
 
-  if (status != shownStatus) { shownStatus = status; drawHeader(); drawLower(); }
+  // Claude und Codex im Wechsel; ist nur eines eingerichtet, bleibt es stehen
+  static uint32_t lastSwitch = 0;
+  bool next = showCodex;
+  if (now - lastSwitch >= viewSec * 1000UL) { lastSwitch = now; next = !showCodex; }
+  if (!codexOn)                                        next = false;
+  else if (token.isEmpty() || loginCode.length())      next = true;   // Anmeldecode stehen lassen
+  bool switched = next != showCodex;
+  showCodex = next;
+
+  Status st = view().st;
+  if (switched || st != shownStatus) { shownStatus = st; drawHeader(); drawLower(); }
 
   if (now - lastAnim >= 140) { lastAnim = now; updateCat(); drawScene(++frame); }
   static uint32_t lastBlink = 0;
